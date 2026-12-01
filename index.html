@@ -134,6 +134,9 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .signin{width:100%;background:var(--card-bg);color:var(--card-ink);border:none;border-radius:20px;padding:20px;text-align:left;display:flex;flex-direction:column;gap:4px}
 .signin b{font-family:var(--f-display);font-size:22px}
 .signin span{color:#BDB7CC;font-size:14px}
+.remind{display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px 14px}
+.remind b{display:block;font-size:14px}
+.remind span{color:var(--muted);font-size:13px}
 .acct{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;color:var(--muted);font-size:13px;margin-top:8px}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(20px + env(safe-area-inset-bottom,0px));background:var(--ink);color:var(--bg);border-radius:14px;padding:12px 16px;display:flex;gap:16px;align-items:center;z-index:30;max-width:calc(100% - 32px);box-shadow:0 8px 30px rgba(0,0,0,.25)}
 .toast button{background:none;border:none;color:var(--amber-fill);font-weight:700;padding:0}
@@ -148,6 +151,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 <script src="firebase-app-compat.js"></script>
 <script src="firebase-auth-compat.js"></script>
 <script src="firebase-firestore-compat.js"></script>
+<script src="firebase-messaging-compat.js"></script>
 <script>
 const S={gate:"starting",user:null,online:navigator.onLine,pets:[],meds:[],logs:[],view:"home",petId:null,db:null,canWrite:true,loaded:{pets:false,meds:false,logs:false},err:null};
 const $=s=>document.querySelector(s);
@@ -225,6 +229,7 @@ function renderHome(){
   return `<div class="top"><h1>Vet Card</h1>${S.canWrite?`<button class="ghost" data-act="addpet">Add pet</button>`:""}</div>
   ${S.pets.length?rows:`<div class="notice">No pets yet. Tap <b>Add pet</b> to make the first card.</div>`}
   ${gone.length?`<div class="section"><h2>In memory</h2>${memo}</div>`:""}
+  ${renderRemind()}
   <div class="acct"><span>${S.online?"Synced":"Offline · changes sync when you're back online"} · ${esc(S.user?S.user.email:"")}</span><button class="link" data-act="signout">Sign out</button></div>`;
 }
 function renderPet(p){
@@ -400,6 +405,7 @@ document.addEventListener("click",async e=>{
     case "close":closeSheet();break;
     case "signin":signIn();break;
     case "signout":stopSync();S.auth.signOut();break;
+    case "remind":enableReminders();break;
     case "home":S.view="home";location.hash="";render();break;
     case "open":S.view="pet";S.petId=id;location.hash="pet-"+id;render();scrollTo(0,0);break;
     case "give":logDose(id,"given");break;
@@ -473,6 +479,51 @@ const FB_CONFIG={
   appId:"1:567189795227:web:f4ff5767549ec92066713e"
 };
 const COL={pets:"vetPets",meds:"vetMeds",logs:"vetLogs"};
+/* ---------- reminders (push) ----------
+   This phone's push token is saved to households/main/vetTokens/{token}.
+   A GitHub Action (.github/workflows/reminders.yml) checks what's due each morning and evening and sends the push. */
+const VAPID_KEY="";
+function pushState(){
+  if(!("Notification" in window)||!("serviceWorker" in navigator)||!window.firebase||!firebase.messaging)return "unsupported";
+  if(!VAPID_KEY)return "notready";
+  if(Notification.permission==="denied")return "blocked";
+  if(Notification.permission==="granted"&&lsGet("vetcard-push"))return "on";
+  return "off";
+}
+function lsGet(k){try{return localStorage.getItem(k)}catch(_){return null}}
+function lsSet(k,v){try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(_){}}
+function renderRemind(){
+  const st=pushState();
+  if(st==="unsupported")return `<div class="remind"><div><b>Reminders</b><span>Open the installed app from your home screen to turn on reminders.</span></div></div>`;
+  if(st==="notready")return "";
+  if(st==="on")return `<div class="remind"><div><b>Reminders are on</b><span>This phone gets a notification at 7 AM and 6 PM when a dose is due.</span></div></div>`;
+  if(st==="blocked")return `<div class="remind"><div><b>Notifications are blocked</b><span>Allow notifications for Vet Card in your phone's settings, then reopen the app.</span></div></div>`;
+  return `<div class="remind"><div><b>Get reminded when a dose is due</b><span>A notification at 7 AM and 6 PM, only on days something is due.</span></div><button class="ghost" data-act="remind">Turn on</button></div>`;
+}
+async function saveToken(token){
+  const prev=lsGet("vetcard-push");
+  await S.fdb.doc("households/main").collection("vetTokens").doc(token).set({email:S.user?S.user.email:"",at:new Date().toISOString(),device:navigator.userAgent.slice(0,120)});
+  if(prev&&prev!==token)S.fdb.doc("households/main").collection("vetTokens").doc(prev).delete().catch(()=>{});
+  lsSet("vetcard-push",token);
+}
+async function getPushToken(){
+  const reg=await navigator.serviceWorker.ready;
+  return firebase.messaging().getToken({vapidKey:VAPID_KEY,serviceWorkerRegistration:reg});
+}
+async function enableReminders(){
+  try{
+    const perm=await Notification.requestPermission();
+    if(perm!=="granted"){render();toast("Notifications weren't allowed, so reminders stay off.");return}
+    const token=await getPushToken();
+    if(!token)throw new Error("no token");
+    await saveToken(token);render();toast("Reminders are on for this phone");
+  }catch(e){toast("Couldn't turn on reminders ("+((e&&e.code)||e.message||"error")+"). Check your connection and try again.")}
+}
+async function refreshReminders(){
+  // keeps this phone's token current; runs quietly after sign-in
+  if(pushState()!=="on")return;
+  try{const t=await getPushToken();if(t)await saveToken(t)}catch(_){}
+}
 let unsubs=[];
 function authError(e){
   const c=e&&e.code;
@@ -526,9 +577,10 @@ function startSync(){
   S.auth.getRedirectResult().catch(e=>{S.authErr=authError(e);render()});
   S.auth.onAuthStateChanged(u=>{
     S.user=u;stopSync();
-    if(u){S.gate=null;startSync()}else S.gate="signedout";
+    if(u){S.gate=null;startSync();refreshReminders()}else S.gate="signedout";
     render();
   });
+  if(firebase.messaging&&VAPID_KEY&&"Notification" in window){try{firebase.messaging().onMessage(m=>{const n=m.notification||{};toast((n.title||"Reminder")+(n.body?": "+n.body:""))})}catch(_){}}
   addEventListener("online",()=>{S.online=true;render()});
   addEventListener("offline",()=>{S.online=false;render()});
   render();
